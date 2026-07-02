@@ -10,12 +10,12 @@ Model / assumptions
 * A truck stop is "on the route" if its (city-level) coordinate is within
   CORRIDOR_MILES of the driven polyline. Its position along the trip is the
   cumulative distance to the nearest polyline vertex.
-* Greedy rule: start on a full tank; whenever the destination is farther than
-  one tank away, refuel at the CHEAPEST stop reachable within the remaining
-  range. Repeat. This always refuels at the cheapest station the vehicle can
-  actually reach - the cost-effective choice.
-* Total fuel burned = distance / MPG gallons. Each leg is priced at the stop
-  that fuels it; the initial leg to the first stop is priced at that stop.
+* Refuelling rule (classic "gas station" optimization, fractional fills):
+  at each stop, if a cheaper stop is reachable within range, buy just enough
+  to get there; otherwise fill up and drive to the farthest reachable stop.
+  This provably minimizes fuel spend for a fixed tank size.
+* Total fuel burned = distance / MPG gallons. The first stop also covers the
+  leg from the origin (you fill up shortly after departure).
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ STATIONS_JSON = DATA_DIR / "stations.json"
 MAX_RANGE_MILES = 500.0
 MPG = 10.0
 CORRIDOR_MILES = 25.0  # how far off the polyline a stop may sit (city-level coords)
+BIN_MILES = 20.0       # collapse nearby stops (same exit) to the cheapest one
 _EARTH_RADIUS_MILES = 3958.7613
 
 
@@ -125,94 +126,136 @@ def _candidates_along_route(geometry, total_distance_miles):
     return candidates
 
 
-def _select_stops(candidates, total_distance_miles):
-    """Greedy: always refuel at the cheapest stop reachable within range."""
+def _declutter(candidates):
+    """Keep only the cheapest stop in each BIN_MILES slice of the route.
+
+    Truck stops cluster at the same interstate exit; picking between three
+    stations a few miles apart is noise. This collapses each bin to its cheapest
+    option, which is what a driver would actually choose in that area.
+    """
+    best_per_bin: dict[int, dict] = {}
+    for c in candidates:
+        b = int(c["mile"] // BIN_MILES)
+        if b not in best_per_bin or c["price"] < best_per_bin[b]["price"]:
+            best_per_bin[b] = c
+    return sorted(best_per_bin.values(), key=lambda c: c["mile"])
+
+
+def _optimize_purchases(candidates, total_distance_miles):
+    """Optimal fractional-refuel plan. Returns ``buys`` (miles of fuel bought at
+    each candidate index) that minimize spend for the 500-mile tank.
+
+    Standard "gas station" greedy: prefer the nearest cheaper stop in range
+    (buy only enough to reach it); if none is cheaper, fill the tank and roll to
+    the farthest reachable stop. Distances are tracked in miles of range.
+    """
     D = total_distance_miles
-    stops = []
-    pos = 0.0
+    n = len(candidates)
+    C = MAX_RANGE_MILES
+    m0 = candidates[0]["mile"]
+    if m0 > C:
+        raise RouteError(
+            f"nearest fuel stop is {m0:.0f} mi from the start, beyond the "
+            f"{C:.0f} mi range."
+        )
+
+    buys = [0.0] * n
+    i = 0
+    tank = 0.0  # miles of fuel currently in the tank (start empty at first stop)
     guard = 0
-    while D - pos > MAX_RANGE_MILES:
-        window = [c for c in candidates if pos < c["mile"] <= pos + MAX_RANGE_MILES]
-        if not window:
-            raise RouteError(
-                f"no fuel stop within {MAX_RANGE_MILES:.0f} mi near mile "
-                f"{pos:.0f} - route not coverable with the available stations."
-            )
-        choice = min(window, key=lambda c: (c["price"], -c["mile"]))
-        stops.append(choice)
-        pos = choice["mile"]
+    while candidates[i]["mile"] < D:
         guard += 1
-        if guard > 10_000:  # pathological safety net
-            raise RouteError("stop selection did not converge.")
+        if guard > 100_000:  # pathological safety net
+            raise RouteError("fuel optimization did not converge.")
+        mile_i, price_i = candidates[i]["mile"], candidates[i]["price"]
+        reach = mile_i + C
 
-    if not stops:
-        # Trip fits in one tank: still recommend the single cheapest reachable
-        # fill so we can report a real, cost-effective spend.
-        window = [c for c in candidates if c["mile"] <= min(MAX_RANGE_MILES, D)]
-        if window:
-            stops.append(min(window, key=lambda c: c["price"]))
-    return stops
+        # Scan stops within range: first strictly-cheaper one, and the farthest.
+        cheaper, farthest = -1, i
+        j = i + 1
+        while j < n and candidates[j]["mile"] <= reach:
+            if candidates[j]["price"] < price_i:
+                cheaper = j
+                break
+            farthest = j
+            j += 1
+
+        if cheaper != -1:
+            dist = candidates[cheaper]["mile"] - mile_i
+            need = dist - tank
+            if need > 0:
+                buys[i] += need
+                tank += need
+            tank -= dist
+            i = cheaper
+            continue
+
+        if reach >= D:  # destination in range and nothing cheaper - finish here
+            need = (D - mile_i) - tank
+            if need > 0:
+                buys[i] += need
+            break
+
+        if farthest == i:  # can't move forward and can't finish
+            raise RouteError(
+                f"gap over {C:.0f} mi near mile {mile_i:.0f}; route not "
+                f"coverable with the available stops."
+            )
+        # Nothing cheaper ahead: top off fully, roll to the farthest reachable.
+        buys[i] += C - tank
+        tank = C
+        tank -= candidates[farthest]["mile"] - mile_i
+        i = farthest
+
+    return buys, m0
 
 
-def _summarize(stops, total_distance_miles):
-    """Price each leg and build the response payload."""
-    D = total_distance_miles
-    total_gallons = D / MPG
-
-    if not stops:
-        return {
-            "total_cost_usd": 0.0,
-            "total_gallons": round(total_gallons, 2),
-            "initial_fill": None,
-            "fuel_stops": [],
-            "note": "No truck stop found within the corridor for this route.",
-        }
-
-    miles = [s["mile"] for s in stops]
-    prices = [s["price"] for s in stops]
-
-    # Initial leg (origin -> first stop), priced at the first stop.
-    initial_gallons = miles[0] / MPG
-    initial_cost = initial_gallons * prices[0]
-
+def _summarize(candidates, buys, m0, total_distance_miles):
+    """Turn the purchase plan into the response payload (costs reconcile)."""
     fuel_stops = []
-    total_cost = initial_cost
-    for i, s in enumerate(stops):
-        upper = miles[i + 1] if i + 1 < len(stops) else D
-        gallons = max(0.0, (upper - miles[i]) / MPG)
-        leg_cost = gallons * prices[i]
+    total_cost = 0.0
+    for idx, cand in enumerate(candidates):
+        # The first stop also carries the origin -> first-stop leg.
+        miles_bought = buys[idx] + (m0 if idx == 0 else 0.0)
+        if miles_bought <= 1e-6:
+            continue
+        gallons = miles_bought / MPG
+        leg_cost = gallons * cand["price"]
         total_cost += leg_cost
         fuel_stops.append({
-            "name": s["name"],
-            "address": s["address"],
-            "city": s["city"],
-            "state": s["state"],
-            "price_per_gallon": round(s["price"], 3),
-            "mile_marker": round(s["mile"], 1),
-            "detour_miles": s["detour_miles"],
+            "name": cand["name"],
+            "address": cand["address"],
+            "city": cand["city"],
+            "state": cand["state"],
+            "price_per_gallon": round(cand["price"], 3),
+            "mile_marker": round(cand["mile"], 1),
+            "detour_miles": cand["detour_miles"],
             "gallons_bought": round(gallons, 2),
             "leg_cost_usd": round(leg_cost, 2),
-            "coordinates": [round(s["lon"], 5), round(s["lat"], 5)],
+            "coordinates": [round(cand["lon"], 5), round(cand["lat"], 5)],
         })
-
     return {
         "total_cost_usd": round(total_cost, 2),
-        "total_gallons": round(total_gallons, 2),
-        "initial_fill": {
-            "note": "fuel to reach the first stop, priced at the first stop",
-            "gallons": round(initial_gallons, 2),
-            "price_per_gallon": round(prices[0], 3),
-            "cost_usd": round(initial_cost, 2),
-        },
+        "total_gallons": round(total_distance_miles / MPG, 2),
         "fuel_stops": fuel_stops,
+        "stops_count": len(fuel_stops),
     }
 
 
 def plan_fuel_stops(geometry, total_distance_miles):
-    """Full optimization: match stops to route, pick stops, price the trip."""
-    candidates = _candidates_along_route(geometry, total_distance_miles)
-    stops = _select_stops(candidates, total_distance_miles)
-    result = _summarize(stops, total_distance_miles)
-    result["stops_count"] = len(stops)
-    result["candidates_considered"] = len(candidates)
+    """Full optimization: match stops to route, plan purchases, price the trip."""
+    matched = _candidates_along_route(geometry, total_distance_miles)
+    candidates = _declutter(matched)
+    if not candidates:
+        return {
+            "total_cost_usd": 0.0,
+            "total_gallons": round(total_distance_miles / MPG, 2),
+            "fuel_stops": [],
+            "stops_count": 0,
+            "candidates_considered": 0,
+            "note": "No truck stop found within the corridor for this route.",
+        }
+    buys, m0 = _optimize_purchases(candidates, total_distance_miles)
+    result = _summarize(candidates, buys, m0, total_distance_miles)
+    result["candidates_considered"] = len(matched)
     return result

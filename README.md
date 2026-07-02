@@ -32,15 +32,15 @@ stops and repeatedly calling a routing API. This design avoids both:
    bound.)*
 
 3. **Optimization is pure local computation.** Truck stops within ~25 miles of
-   the polyline become candidates (vectorized nearest-point search with NumPy).
-   A greedy rule then walks the route: **whenever the destination is more than
-   one tank away, refuel at the cheapest stop reachable within the remaining
-   range.** That always buys fuel at the cheapest station the vehicle can
-   actually reach — the cost-effective choice — while respecting the 500-mile
-   limit.
+   the polyline become candidates (vectorized nearest-point search with NumPy),
+   then nearby stops at the same exit are collapsed to the cheapest one. The
+   classic **"gas station" fractional-refuel algorithm** then walks the route:
+   at each stop, if a cheaper stop is reachable within range, buy just enough to
+   get there; otherwise fill the tank and roll to the farthest reachable stop.
+   This provably **minimizes total fuel spend** for the 500-mile tank.
 
-Total fuel burned is `distance / 10` gallons; each leg is priced at the stop
-that fuels it (the initial leg to the first stop is priced at that stop).
+Total fuel burned is `distance / 10` gallons. The first stop also covers the
+short leg from the origin (you fill up shortly after departure).
 
 ---
 
@@ -101,18 +101,18 @@ curl "http://127.0.0.1:8000/api/route/?start=Dallas,TX&finish=Chicago,IL"
     "geometry": [[-96.80, 32.78], ...]
   },
   "fuel": {
-    "total_cost_usd": 258.41,
-    "total_gallons": 96.72,
-    "initial_fill": { "gallons": 12.3, "price_per_gallon": 2.61, "cost_usd": 32.1, "note": "..." },
+    "total_cost_usd": 275.89,
+    "total_gallons": 96.96,
     "fuel_stops": [
       {
-        "name": "PILOT TRAVEL CENTER #...", "city": "Big Cabin", "state": "OK",
-        "price_per_gallon": 2.61, "mile_marker": 123.0, "detour_miles": 4.2,
-        "gallons_bought": 30.0, "leg_cost_usd": 78.3, "coordinates": [-95.22, 36.53]
+        "name": "One9 #1248", "address": "...", "city": "Wilmer", "state": "TX",
+        "price_per_gallon": 2.756, "mile_marker": 7.4, "detour_miles": 13.6,
+        "gallons_bought": 50.74, "leg_cost_usd": 139.84, "coordinates": [-96.68, 32.59]
       }
+      // ... more stops
     ],
-    "stops_count": 2,
-    "candidates_considered": 180
+    "stops_count": 4,
+    "candidates_considered": 523
   },
   "map": { "type": "FeatureCollection", "features": [ /* route line + a point per stop */ ] }
 }

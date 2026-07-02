@@ -9,7 +9,7 @@ from route.services.fuel import (
     MAX_RANGE_MILES,
     MPG,
     _candidates_along_route,
-    _select_stops,
+    _optimize_purchases,
     _summarize,
     plan_fuel_stops,
 )
@@ -40,36 +40,46 @@ class GeocodeTests(SimpleTestCase):
 
 
 class StopSelectionTests(SimpleTestCase):
-    def test_picks_cheapest_within_range_and_costs_reconcile(self):
-        # 1000-mi trip; cheapest reachable stop should win at each refuel.
+    def _plan(self, cands, distance):
+        buys, m0 = _optimize_purchases(cands, distance)
+        return _summarize(cands, buys, m0, distance)
+
+    def test_optimal_plan_prefers_cheap_stops_and_costs_reconcile(self):
+        # 1000-mi trip. Optimal fractional plan: buy minimally at pricey stops,
+        # load up at the cheapest reachable one, and skip the $4.00 outlier.
         cands = [
             _candidate(100, 3.00), _candidate(300, 2.50), _candidate(450, 4.00),
             _candidate(600, 2.80), _candidate(900, 2.60),
         ]
-        stops = _select_stops(cands, 1000.0)
-        miles = [s["mile"] for s in stops]
-        self.assertEqual(miles, [300.0, 600.0])  # cheapest in each window
+        summary = self._plan(cands, 1000.0)
 
-        # Range respected: first stop and every gap within one tank.
+        self.assertAlmostEqual(summary["total_gallons"], 1000.0 / MPG)
+        self.assertAlmostEqual(summary["total_cost_usd"], 269.0, places=2)  # provably optimal
+
+        stops = summary["fuel_stops"]
+        prices = [s["price_per_gallon"] for s in stops]
+        self.assertNotIn(4.00, prices)  # never buys at the expensive outlier
+        # The cheapest reachable stop ($2.50) carries the most fuel.
+        cheapest = max(stops, key=lambda s: s["gallons_bought"])
+        self.assertEqual(cheapest["price_per_gallon"], 2.50)
+
+        # Range respected + per-stop legs sum back to the reported total.
+        miles = [s["mile_marker"] for s in stops]
         self.assertLessEqual(miles[0], MAX_RANGE_MILES)
         for a, b in zip(miles, miles[1:]):
             self.assertLessEqual(b - a, MAX_RANGE_MILES)
-
-        summary = _summarize(stops, 1000.0)
-        # Total gallons = distance / MPG, independent of where we buy.
-        self.assertAlmostEqual(summary["total_gallons"], 1000.0 / MPG)
-        # 30g @2.50 (initial) + 30g @2.50 + 40g @2.80 = 262.0
-        self.assertAlmostEqual(summary["total_cost_usd"], 262.0, places=2)
-        # Per-stop legs + initial fill must sum back to the reported total.
-        parts = summary["initial_fill"]["cost_usd"] + sum(
-            s["leg_cost_usd"] for s in summary["fuel_stops"]
+        self.assertAlmostEqual(
+            sum(s["leg_cost_usd"] for s in stops), summary["total_cost_usd"], places=2
         )
-        self.assertAlmostEqual(parts, summary["total_cost_usd"], places=2)
 
-    def test_short_trip_still_recommends_one_fill(self):
-        stops = _select_stops([_candidate(50, 3.10), _candidate(200, 2.90)], 300.0)
-        self.assertEqual(len(stops), 1)
-        self.assertEqual(stops[0]["price"], 2.90)  # cheapest reachable
+    def test_short_trip_prices_whole_route(self):
+        summary = self._plan([_candidate(50, 3.10), _candidate(200, 2.90)], 300.0)
+        self.assertAlmostEqual(summary["total_gallons"], 30.0)
+        self.assertAlmostEqual(
+            sum(s["leg_cost_usd"] for s in summary["fuel_stops"]),
+            summary["total_cost_usd"], places=2,
+        )
+        self.assertIn(2.90, [s["price_per_gallon"] for s in summary["fuel_stops"]])
 
 
 class CorridorMatchingTests(SimpleTestCase):
