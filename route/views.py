@@ -98,7 +98,6 @@ def route_view(request):
             "distance_miles": round(route["distance_miles"], 1),
             "duration_hours": round(route["duration_min"] / 60.0, 2),
             "external_api_calls": external_calls,
-            "geometry": route["geometry"],
         },
         "fuel": fuel,
         "map": _map_geojson(route["geometry"], fuel["fuel_stops"]),

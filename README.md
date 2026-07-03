@@ -97,8 +97,7 @@ curl "http://127.0.0.1:8000/api/route/?start=Dallas,TX&finish=Chicago,IL"
   "route": {
     "distance_miles": 967.2,
     "duration_hours": 14.3,
-    "external_api_calls": 1,          // proof of the single routing call
-    "geometry": [[-96.80, 32.78], ...]
+    "external_api_calls": 1           // proof of the single routing call
   },
   "fuel": {
     "total_cost_usd": 275.89,
